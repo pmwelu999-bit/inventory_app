@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+app/
+
+# Local business records
+inventory.json
+sales.json
+expenses.json
+Customar_data.json
+
+# Local editor and workspace state
+argv.json
+cache.json
+copilot-user-cache.json
+extensions.json
+externals.spdx.json
+languagepacks.json
+managed-settings.*.order.json
+sbom.spdx.json
+tiledSessionRestore2.json
+
+.streamlit/secrets.toml

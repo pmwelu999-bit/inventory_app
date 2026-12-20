@@ -1,3 +1,3 @@
-streamlit
-pandas
-tinydb
+streamlit>=1.42,<2
+pandas>=2.0
+psycopg[binary]>=3.2,<4

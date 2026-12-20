@@ -1,17 +1,7 @@
-import os
-from pathlib import Path
-
-def _db_path(name: str) -> str:
-    base = os.getenv("FLET_APP_STORAGE_DATA")
-    if base:
-        Path(base).mkdir(parents=True, exist_ok=True)
-        return str(Path(base) / name)
-    return name
-
 from datetime import datetime
 from typing import TypedDict
-from tinydb import TinyDB
-from db import DATABASE
+
+from db import Document, get_connection
 
 
 class SALE_RECORD(TypedDict):
@@ -26,10 +16,6 @@ class SALE_RECORD(TypedDict):
 
 
 class SALES_DB:
-    def __init__(self):
-        self.sales = TinyDB(_db_path("sales.json"))
-        self.inventory_db = DATABASE()
-
     def record_sale(
         self,
         name: str,
@@ -37,70 +23,130 @@ class SALES_DB:
         customer: str = "Walk-in",
         date: datetime | str | None = None,
     ) -> tuple[bool, str]:
-        """Records a sale and removes sold units from inventory.json."""
         unit_sold = int(unit_sold)
         if unit_sold <= 0:
             return False, "Units sold must be greater than 0."
 
-        item = self.inventory_db.seach_item(name)
-        if not item:
-            return False, f"Item '{name}' not found in inventory."
+        with get_connection() as connection:
+            item = connection.execute(
+                """
+                SELECT id, name, unit, buy_price, selling_price
+                FROM inventory WHERE LOWER(name) = LOWER(%s)
+                FOR UPDATE
+                """,
+                (name,),
+            ).fetchone()
+            if item is None:
+                return False, f"Item '{name}' not found in inventory."
 
-        exact_name = item["name"]
-        available_units = int(item["unit"])
+            available_units = int(item["unit"])
+            if available_units < unit_sold:
+                return False, f"Not enough stock. Only {available_units} left."
 
-        if available_units < unit_sold:
-            return False, f"Not enough stock. Only {available_units} left."
+            buy_price = float(item["buy_price"])
+            selling_price = float(item["selling_price"])
+            total_revenue = selling_price * unit_sold
+            profit = (selling_price - buy_price) * unit_sold
+            if date is None:
+                date_value = datetime.now().isoformat()
+            elif isinstance(date, datetime):
+                date_value = date.isoformat()
+            else:
+                date_value = str(date)
 
-        new_units = available_units - unit_sold
-        self.inventory_db.update_unit(exact_name, new_units)
-
-        buy_price = float(item["buy_price"])
-        selling_price = float(item["selling_price"])
-        total_revenue = selling_price * unit_sold
-        profit = (selling_price - buy_price) * unit_sold
-
-        if date is None:
-            date_str = datetime.now().isoformat()
-        elif isinstance(date, datetime):
-            date_str = date.isoformat()
-        else:
-            date_str = str(date)
-
-        self.sales.insert(
-            SALE_RECORD(
-                item_name=exact_name,
-                unit_sold=unit_sold,
-                buy_price=buy_price,
-                selling_price=selling_price,
-                total_revenue=total_revenue,
-                profit=profit,
-                customer=customer,
-                date=date_str,
+            remaining_units = available_units - unit_sold
+            connection.execute(
+                "UPDATE inventory SET unit = %s WHERE id = %s",
+                (remaining_units, item["id"]),
             )
+            connection.execute(
+                """
+                INSERT INTO sales (
+                    item_name, unit_sold, buy_price, selling_price,
+                    total_revenue, profit, customer, date
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    item["name"],
+                    unit_sold,
+                    buy_price,
+                    selling_price,
+                    total_revenue,
+                    profit,
+                    customer,
+                    date_value,
+                ),
+            )
+
+        return (
+            True,
+            f"Sold {unit_sold} x {item['name']}. Remaining stock: {remaining_units}",
         )
-        return True, f"Sold {unit_sold} x {exact_name}. Remaining stock: {new_units}"
 
     def extract_data(self):
-        """Return all recorded sales."""
-        return self.sales.all()
+        with get_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, item_name, unit_sold, buy_price, selling_price,
+                    total_revenue, profit, customer, date
+                FROM sales ORDER BY id
+                """
+            ).fetchall()
+        return [
+            Document(
+                row["id"],
+                {
+                    "item_name": row["item_name"],
+                    "unit_sold": row["unit_sold"],
+                    "buy_price": row["buy_price"],
+                    "selling_price": row["selling_price"],
+                    "total_revenue": row["total_revenue"],
+                    "profit": row["profit"],
+                    "customer": row["customer"],
+                    "date": row["date"],
+                },
+            )
+            for row in rows
+        ]
 
     def get_total_revenue(self) -> float:
-        return sum(float(doc["total_revenue"]) for doc in self.sales.all())
+        with get_connection() as connection:
+            row = connection.execute(
+                "SELECT COALESCE(SUM(total_revenue), 0) AS total FROM sales"
+            ).fetchone()
+        return float(row["total"])
 
     def get_total_gross_profit(self) -> float:
-        return sum(float(doc["profit"]) for doc in self.sales.all())
+        with get_connection() as connection:
+            row = connection.execute(
+                "SELECT COALESCE(SUM(profit), 0) AS total FROM sales"
+            ).fetchone()
+        return float(row["total"])
 
     def delete_sale(self, doc_id: int) -> bool:
-        sale = self.sales.get(doc_id=doc_id)
-        if sale is None:
-            return False
+        with get_connection() as connection:
+            sale = connection.execute(
+                "SELECT id, item_name, unit_sold FROM sales WHERE id = %s FOR UPDATE",
+                (doc_id,),
+            ).fetchone()
+            if sale is None:
+                return False
 
-        item = self.inventory_db.seach_item(sale["item_name"])
-        if item is None:
-            return False
+            item = connection.execute(
+                """
+                SELECT id, unit FROM inventory
+                WHERE LOWER(name) = LOWER(%s)
+                FOR UPDATE
+                """,
+                (sale["item_name"],),
+            ).fetchone()
+            if item is None:
+                return False
 
-        restored_units = int(item["unit"]) + int(sale["unit_sold"])
-        self.inventory_db.update_unit(item["name"], restored_units)
-        self.sales.remove(doc_ids=[doc_id])
+            connection.execute(
+                "UPDATE inventory SET unit = unit + %s WHERE id = %s",
+                (int(sale["unit_sold"]), item["id"]),
+            )
+            connection.execute("DELETE FROM sales WHERE id = %s", (doc_id,))
         return True

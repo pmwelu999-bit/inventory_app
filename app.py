@@ -1,13 +1,18 @@
+import logging
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 
 import pandas as pd
+import psycopg
 import streamlit as st
 
-from db import DATABASE
+from db import DATABASE, ensure_schema, get_database_url
 from db_customar import Customar_data
 from expens import EXPENSE_DB
 from sells_db import SALES_DB
 
+
+LOGGER = logging.getLogger(__name__)
 
 st.set_page_config(
     page_title="DukaManager | Business Tracker",
@@ -36,6 +41,79 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+
+def read_secret(name: str):
+    try:
+        return st.secrets[name]
+    except (FileNotFoundError, KeyError):
+        return None
+
+
+database_url = read_secret("SUPABASE_DB_URL")
+allowed_emails = read_secret("ALLOWED_EMAILS")
+auth_config = read_secret("auth")
+required_auth_settings = {
+    "redirect_uri",
+    "cookie_secret",
+    "client_id",
+    "client_secret",
+    "server_metadata_url",
+}
+configuration_missing = []
+if not database_url:
+    try:
+        get_database_url()
+    except RuntimeError:
+        configuration_missing.append("SUPABASE_DB_URL")
+if not isinstance(allowed_emails, list) or not any(
+    isinstance(email, str) and email.strip() for email in allowed_emails
+):
+    configuration_missing.append("ALLOWED_EMAILS")
+if not isinstance(auth_config, Mapping) or any(
+    not auth_config.get(setting) for setting in required_auth_settings
+):
+    configuration_missing.append("[auth] OIDC settings")
+
+if configuration_missing:
+    st.title("Secure setup required")
+    st.error(
+        "Configure these values in Streamlit Cloud → App settings → Secrets: "
+        + ", ".join(configuration_missing)
+    )
+    st.caption(
+        "The app is fail-closed: it will not open business records until "
+        "database access and Google sign-in are configured."
+    )
+    st.stop()
+
+if not st.user.is_logged_in:
+    st.title("DukaManager sign in")
+    st.caption("Sign in with an approved Google account to access this business.")
+    st.button("Sign in with Google", on_click=st.login, type="primary")
+    st.stop()
+
+user_email = str(st.user.get("email", "")).strip().casefold()
+email_verified = st.user.get("email_verified") is True
+approved_emails = {
+    email.strip().casefold()
+    for email in allowed_emails
+    if isinstance(email, str) and email.strip()
+}
+if not email_verified or user_email not in approved_emails:
+    st.title("Access restricted")
+    st.error(
+        "Use a verified Google email address that is on the business access allow-list."
+    )
+    st.button("Sign out", on_click=st.logout)
+    st.stop()
+
+try:
+    ensure_schema()
+except psycopg.Error:
+    LOGGER.exception("Could not initialize the Supabase database schema.")
+    st.error("The business database is unavailable. Check its Streamlit secret.")
+    st.stop()
 
 inventory_db = DATABASE()
 sales_db = SALES_DB()
@@ -128,6 +206,8 @@ def download_csv(label: str, rows: list[dict], filename: str) -> None:
 
 st.sidebar.title("📊 DukaManager")
 st.sidebar.caption("Your business, at a glance")
+st.sidebar.caption(f"Signed in as {user_email}")
+st.sidebar.button("Log out", on_click=st.logout)
 page = st.sidebar.radio(
     "WORKSPACE",
     ["Overview", "Inventory", "Sales", "Customers", "Expenses", "Reports"],

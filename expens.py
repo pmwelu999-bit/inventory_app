@@ -1,60 +1,64 @@
-import os
-from pathlib import Path
-
-def _db_path(name: str) -> str:
-    base = os.getenv("FLET_APP_STORAGE_DATA")
-    if base:
-        Path(base).mkdir(parents=True, exist_ok=True)
-        return str(Path(base) / name)
-    return name
-
 from datetime import datetime
-from typing import TypedDict
-from tinydb import TinyDB
 
-
-class EXPENSE_RECORD(TypedDict):
-    title: str
-    category: str
-    amount: float
-    date: str
+from db import Document, get_connection
 
 
 class EXPENSE_DB:
-    def __init__(self):
-        self.expenses = TinyDB(_db_path("expenses.json"))
-
     def add_expense(
         self,
         title: str,
         amount: float,
         category: str = "General",
         date: datetime | str | None = None,
-    ):
+    ) -> None:
         if date is None:
-            date_str = datetime.now().isoformat()
+            date_value = datetime.now().isoformat()
         elif isinstance(date, datetime):
-            date_str = date.isoformat()
+            date_value = date.isoformat()
         else:
-            date_str = str(date)
+            date_value = str(date)
 
-        self.expenses.insert(
-            EXPENSE_RECORD(
-                title=title.strip(),
-                category=category.strip(),
-                amount=float(amount),
-                date=date_str,
+        with get_connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO expenses (title, category, amount, date)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (title.strip(), category.strip(), float(amount), date_value),
             )
-        )
 
     def extract_data(self):
-        return self.expenses.all()
+        with get_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, title, category, amount, date
+                FROM expenses ORDER BY id
+                """
+            ).fetchall()
+        return [
+            Document(
+                row["id"],
+                {
+                    "title": row["title"],
+                    "category": row["category"],
+                    "amount": row["amount"],
+                    "date": row["date"],
+                },
+            )
+            for row in rows
+        ]
 
     def get_total_expenses(self) -> float:
-        return sum(float(doc["amount"]) for doc in self.expenses.all())
+        with get_connection() as connection:
+            row = connection.execute(
+                "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses"
+            ).fetchone()
+        return float(row["total"])
 
     def delete_expense(self, doc_id: int) -> bool:
-        if self.expenses.contains(doc_id=doc_id):
-            self.expenses.remove(doc_ids=[doc_id])
-            return True
-        return False
+        with get_connection() as connection:
+            result = connection.execute(
+                "DELETE FROM expenses WHERE id = %s",
+                (doc_id,),
+            )
+        return result.rowcount > 0

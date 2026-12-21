@@ -1,15 +1,21 @@
 import logging
-from collections.abc import Mapping
 from datetime import date, datetime, timedelta
+import time
 
 import pandas as pd
 import psycopg
 import streamlit as st
 
-from db import DATABASE, ensure_schema, get_database_url
+from db import (
+    DATABASE,
+    LegacyDataMigrationError,
+    ensure_schema,
+    get_database_url,
+)
 from db_customar import Customar_data
 from expens import EXPENSE_DB
 from sells_db import SALES_DB
+from supabase_auth import AuthSession, SupabaseAuth, SupabaseAuthError
 
 
 LOGGER = logging.getLogger(__name__)
@@ -51,29 +57,23 @@ def read_secret(name: str):
 
 
 database_url = read_secret("SUPABASE_DB_URL")
-allowed_emails = read_secret("ALLOWED_EMAILS")
-auth_config = read_secret("auth")
-required_auth_settings = {
-    "redirect_uri",
-    "cookie_secret",
-    "client_id",
-    "client_secret",
-    "server_metadata_url",
-}
+supabase_url = read_secret("SUPABASE_URL")
+supabase_auth_key = (
+    read_secret("SUPABASE_ANON_KEY")
+    or read_secret("SUPABASE_PUBLISHABLE_KEY")
+)
 configuration_missing = []
 if not database_url:
     try:
         get_database_url()
     except RuntimeError:
         configuration_missing.append("SUPABASE_DB_URL")
-if not isinstance(allowed_emails, list) or not any(
-    isinstance(email, str) and email.strip() for email in allowed_emails
-):
-    configuration_missing.append("ALLOWED_EMAILS")
-if not isinstance(auth_config, Mapping) or any(
-    not auth_config.get(setting) for setting in required_auth_settings
-):
-    configuration_missing.append("[auth] OIDC settings")
+if not supabase_url:
+    configuration_missing.append("SUPABASE_URL")
+if not supabase_auth_key:
+    configuration_missing.append(
+        "SUPABASE_ANON_KEY or SUPABASE_PUBLISHABLE_KEY"
+    )
 
 if configuration_missing:
     st.title("Secure setup required")
@@ -83,42 +83,116 @@ if configuration_missing:
     )
     st.caption(
         "The app is fail-closed: it will not open business records until "
-        "database access and Google sign-in are configured."
+        "the Supabase database and authentication settings are configured."
     )
     st.stop()
 
-if not st.user.is_logged_in:
-    st.title("DukaManager sign in")
-    st.caption("Sign in with an approved Google account to access this business.")
-    st.button("Sign in with Google", on_click=st.login, type="primary")
+auth_client = SupabaseAuth(str(supabase_url), str(supabase_auth_key))
+saved_session = st.session_state.get("supabase_auth_session")
+auth_session = None
+if saved_session is not None:
+    try:
+        auth_session = AuthSession.from_state(saved_session)
+        if auth_session.expires_at <= time.time() + 60:
+            auth_session = auth_client.refresh(auth_session.refresh_token)
+            st.session_state["supabase_auth_session"] = auth_session.to_state()
+    except ValueError:
+        st.session_state.pop("supabase_auth_session", None)
+    except SupabaseAuthError as error:
+        st.error(f"Could not refresh your sign-in: {error}")
+        if st.button("Return to sign in"):
+            st.session_state.pop("supabase_auth_session", None)
+            st.rerun()
+        st.stop()
+
+if auth_session is None:
+    st.title("DukaManager")
+    st.caption("Create an account to start a private business workspace.")
+    sign_in_tab, sign_up_tab = st.tabs(["Sign in", "Create account"])
+
+    with sign_in_tab:
+        with st.form("sign_in_form"):
+            sign_in_email = st.text_input("Email", key="sign_in_email")
+            sign_in_password = st.text_input(
+                "Password", type="password", key="sign_in_password"
+            )
+            sign_in_submitted = st.form_submit_button("Sign in", type="primary")
+        if sign_in_submitted:
+            if not sign_in_email.strip() or not sign_in_password:
+                st.error("Enter your email and password.")
+            else:
+                try:
+                    auth_session = auth_client.sign_in(
+                        sign_in_email, sign_in_password
+                    )
+                except SupabaseAuthError as error:
+                    st.error(str(error))
+                else:
+                    st.session_state["supabase_auth_session"] = (
+                        auth_session.to_state()
+                    )
+                    st.rerun()
+
+    with sign_up_tab:
+        with st.form("sign_up_form"):
+            sign_up_email = st.text_input("Email", key="sign_up_email")
+            sign_up_password = st.text_input(
+                "Password", type="password", key="sign_up_password"
+            )
+            confirm_password = st.text_input(
+                "Confirm password", type="password", key="confirm_password"
+            )
+            sign_up_submitted = st.form_submit_button(
+                "Create account", type="primary"
+            )
+        if sign_up_submitted:
+            if not sign_up_email.strip():
+                st.error("Enter your email address.")
+            elif len(sign_up_password) < 8:
+                st.error("Use a password with at least 8 characters.")
+            elif sign_up_password != confirm_password:
+                st.error("The passwords do not match.")
+            else:
+                try:
+                    auth_session = auth_client.sign_up(
+                        sign_up_email, sign_up_password
+                    )
+                except SupabaseAuthError as error:
+                    st.error(str(error))
+                else:
+                    if auth_session is None:
+                        st.success(
+                            "Account created. Check your email to confirm it, "
+                            "then sign in."
+                        )
+                    else:
+                        st.session_state["supabase_auth_session"] = (
+                            auth_session.to_state()
+                        )
+                        st.rerun()
     st.stop()
 
-user_email = str(st.user.get("email", "")).strip().casefold()
-email_verified = st.user.get("email_verified") is True
-approved_emails = {
-    email.strip().casefold()
-    for email in allowed_emails
-    if isinstance(email, str) and email.strip()
-}
-if not email_verified or user_email not in approved_emails:
-    st.title("Access restricted")
-    st.error(
-        "Use a verified Google email address that is on the business access allow-list."
-    )
-    st.button("Sign out", on_click=st.logout)
-    st.stop()
+user_id = auth_session.user_id
+user_email = auth_session.email
 
 try:
     ensure_schema()
+except LegacyDataMigrationError:
+    LOGGER.exception("Existing business data needs account ownership migration.")
+    st.error(
+        "The database has records without account ownership. They must be "
+        "assigned to an account before secure multi-account access can start."
+    )
+    st.stop()
 except psycopg.Error:
     LOGGER.exception("Could not initialize the Supabase database schema.")
     st.error("The business database is unavailable. Check its Streamlit secret.")
     st.stop()
 
-inventory_db = DATABASE()
-sales_db = SALES_DB()
-customer_db = Customar_data()
-expense_db = EXPENSE_DB()
+inventory_db = DATABASE(user_id)
+sales_db = SALES_DB(user_id)
+customer_db = Customar_data(user_id)
+expense_db = EXPENSE_DB(user_id)
 
 
 def money(value: float) -> str:
@@ -207,7 +281,9 @@ def download_csv(label: str, rows: list[dict], filename: str) -> None:
 st.sidebar.title("📊 DukaManager")
 st.sidebar.caption("Your business, at a glance")
 st.sidebar.caption(f"Signed in as {user_email}")
-st.sidebar.button("Log out", on_click=st.logout)
+if st.sidebar.button("Log out"):
+    st.session_state.pop("supabase_auth_session", None)
+    st.rerun()
 page = st.sidebar.radio(
     "WORKSPACE",
     ["Overview", "Inventory", "Sales", "Customers", "Expenses", "Reports"],

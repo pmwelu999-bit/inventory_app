@@ -4,6 +4,9 @@ from db import Document, get_connection
 
 
 class EXPENSE_DB:
+    def __init__(self, user_id: str):
+        self.user_id = user_id
+
     def add_expense(
         self,
         title: str,
@@ -18,17 +21,23 @@ class EXPENSE_DB:
         else:
             date_value = str(date)
 
-        with get_connection() as connection:
+        with get_connection(self.user_id) as connection:
             connection.execute(
                 """
-                INSERT INTO expenses (title, category, amount, date)
-                VALUES (%s, %s, %s, %s)
+                INSERT INTO expenses (user_id, title, category, amount, date)
+                VALUES (%s, %s, %s, %s, %s)
                 """,
-                (title.strip(), category.strip(), float(amount), date_value),
+                (
+                    self.user_id,
+                    title.strip(),
+                    category.strip(),
+                    float(amount),
+                    date_value,
+                ),
             )
 
     def extract_data(self):
-        with get_connection() as connection:
+        with get_connection(self.user_id) as connection:
             rows = connection.execute(
                 """
                 SELECT id, title, category, amount, date
@@ -49,14 +58,14 @@ class EXPENSE_DB:
         ]
 
     def get_total_expenses(self) -> float:
-        with get_connection() as connection:
+        with get_connection(self.user_id) as connection:
             row = connection.execute(
                 "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses"
             ).fetchone()
         return float(row["total"])
 
     def delete_expense(self, doc_id: int) -> bool:
-        with get_connection() as connection:
+        with get_connection(self.user_id) as connection:
             result = connection.execute(
                 "DELETE FROM expenses WHERE id = %s",
                 (doc_id,),
